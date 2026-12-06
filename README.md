@@ -80,14 +80,42 @@ Any other OpenAI-compatible client works too: point it at
 
 ## Models
 
-| Model ID | Google model | Speed | Best for |
+| Model ID | Needs login | Speed | What it is |
 | --- | --- | --- | --- |
-| `gemini-web` | Gemini 4 Hydrogen | ~3–5 s per step | default, best answers |
-| `gemini-web-lite` | Gemini 3.5 Flash-Lite | ~2.5–3 s per step | quick edits, small tasks |
+| `gemini-web` | no | ~3–5 s per step | Gemini 4 Hydrogen, guest. Default. |
+| `gemini-web-lite` | no | ~2.5–3 s per step | Gemini 3.5 Flash-Lite, guest. Fastest. |
+| `gemini-account` | yes | ~4–5 s per step | Your account's fast model, with signed-in limits |
+| `gemini-account-thinking` | yes | ~14–20 s per step | Thinking tier. Streams Gemini's reasoning into OpenCode. |
 
-These are the only two models Google serves to signed-out users (checked
-December 2026). Pro, Thinking and the other models in the Gemini picker need an
-account, so they are not offered here.
+Guest models are the only two Google serves signed out. The account models were
+probed on a free account (December 2026); paid tiers may unlock more. Without a
+login, account models answer in guest mode and say so in the reasoning panel,
+so switching is always safe.
+
+## Optional: log in for thinking models
+
+```bash
+npm run login     # Windows: double-click login.cmd
+```
+
+A normal Chrome, Edge or Brave window opens in its **own separate profile**.
+Sign in to Google, wait for Gemini to load, close the window. That's it, and
+the running server picks it up without a restart.
+
+- **Why Google allows it:** the login window is your real browser with no
+  automation attached, so you don't get "This browser may not be secure".
+  Google may show a normal CAPTCHA the first time, because the profile is new.
+- **Staying logged in:** every 30 minutes the server quietly reopens that
+  profile headless and visits Gemini, which rotates the session cookies the way
+  a real visit does. Expect the login to last until you sign out or Google asks
+  for a re-login. If it lapses, account models fall back to guest and
+  `/health` says to run `npm run login` again.
+- **Your Gemini history stays clean:** account requests use temporary chats.
+- **Log out:** `npm run logout` deletes the profile and the saved session.
+
+The profile and session live in `~/.gemini-web-proxy/`, never in the repo.
+This is unofficial automated use of your Google account, so a spare account is
+the safer choice.
 
 ## Features
 
@@ -105,11 +133,11 @@ account, so they are not offered here.
 **Is this really free? Do I need a Gemini API key?**
 Yes, it's free, and no, you don't need a key. It uses the same public guest mode as visiting gemini.google.com without signing in.
 
-**Does it need my Google account or browser cookies?**
-No. It runs signed out and never asks for credentials.
+**Does it need my Google account?**
+No. Guest models need nothing. Logging in is optional and only unlocks the account models; you never paste cookies.
 
-**Can I get thinking mode or set the reasoning effort?**
-No. Google doesn't send its reasoning to signed-out users, and the web endpoint has no temperature or effort setting.
+**Can I get thinking mode?**
+Yes, with `npm run login` and the `gemini-account-thinking` model. Guest mode has no thinking, and there is no temperature or effort setting either way.
 
 **Can I use it outside OpenCode?**
 Yes. Anything that speaks the OpenAI chat completions API works: Continue, Aider, Open WebUI, LangChain, plain `curl`.
@@ -152,6 +180,9 @@ Nothing needs configuring, but optional environment variables exist:
 | `src/prompt.mjs` | OpenAI messages → Gemini prompt; tool calls parsed back out |
 | `src/server.mjs` | OpenAI-compatible HTTP server |
 | `src/cli.mjs` | Terminal chat |
+| `src/browser.mjs` | Login window and headless session refresh |
+| `src/account.mjs` | Keeps the login alive; guest fallback |
+| `src/login.mjs` | `npm run login` / `npm run logout` |
 
 ## Disclaimer
 

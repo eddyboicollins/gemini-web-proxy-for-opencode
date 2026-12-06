@@ -35,7 +35,9 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
-    "chat": "node src/cli.mjs"
+    "chat": "node src/cli.mjs",
+    "login": "node src/login.mjs",
+    "logout": "node src/login.mjs --logout"
   },
   "engines": {
     "node": ">=18"

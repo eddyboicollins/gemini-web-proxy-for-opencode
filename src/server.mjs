@@ -12,6 +12,7 @@
 import http from 'node:http';
 import { askGemini, hasSession, sessionInfo, forgetSession, warmup, STALL_TIMEOUT_MS } from './gemini.mjs';
 import { buildPrompt, parseToolCalls, hasToolMarker, titleRequest, TOOL_START_RE } from './prompt.mjs';
+import { accountInfo, startAccountKeeper } from './account.mjs';
 
 const PORT = Number(process.env.GEMINI_WEB_PORT || 8788);
 const HOST = process.env.GEMINI_WEB_HOST || '127.0.0.1';
@@ -58,13 +59,16 @@ function readBody(req) {
   });
 }
 
-// The two models Google serves to signed-out users (measured Dec 2026).
+// Guest: the two models Google serves signed out (measured Dec 2026).
+// Account: need `npm run login`; without a login they answer as guest.
 const LITE_ID = `${MODEL_ID}-lite`;
 const MODELS = [
   { id: MODEL_ID, name: MODEL_NAME, upstream: 'default' },
   { id: LITE_ID, name: 'Gemini 3.5 Flash-Lite (fastest)', upstream: 'lite' },
+  { id: 'gemini-account', name: 'Gemini Fast (logged in)', upstream: 'account:flash' },
+  { id: 'gemini-account-thinking', name: 'Gemini Thinking (logged in, shows reasoning)', upstream: 'account:thinking' },
 ];
-const upstreamFor = (model) => (/lite/i.test(String(model || '')) ? 'lite' : 'default');
+const upstreamFor = (model) => MODELS.find((m) => m.id === model)?.upstream || (/lite/i.test(String(model || '')) ? 'lite' : 'default');
 
 function modelList() {
   return {
@@ -323,7 +327,7 @@ Gemini session cached: <b>${hasSession() ? 'yes' : 'no'}</b></p>
     if (path === '/health') {
       return json(res, 200, {
         ok: true,
-        mode: 'guest',
+        ...accountInfo(),
         ...sessionInfo(),
         stallTimeoutMs: STALL_TIMEOUT_MS,
       });
@@ -355,9 +359,15 @@ server.listen(PORT, HOST, () => {
   console.log('');
   console.log('  Gemini Web Client — OpenAI-compatible');
   console.log(`  Base URL   http://${HOST}:${PORT}/v1`);
-  console.log(`  Models     ${MODEL_ID} (best) · ${LITE_ID} (fastest)`);
+  console.log(`  Models     ${MODEL_ID} · ${LITE_ID} (guest) · gemini-account · gemini-account-thinking (login)`);
   console.log('  Tools      emulated through a text tool_call protocol');
-  console.log('  Auth       guest — no login, no cookies, nothing to configure');
+  const acct = accountInfo();
+  console.log(
+    acct.account === 'signed-in'
+      ? '  Auth       guest + Google account (account models unlocked)'
+      : '  Auth       guest (run `npm run login` to unlock account models)',
+  );
+  startAccountKeeper(log);
   console.log('  Leave this window open. Ctrl+C stops the server.');
   console.log('');
   const t = Date.now();

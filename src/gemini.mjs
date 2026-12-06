@@ -20,6 +20,8 @@
  */
 
 import https from 'node:https';
+import crypto from 'node:crypto';
+import { accountCookies, isSignedIn, refreshAccount, onAccountChange } from './account.mjs';
 
 const APP_URL = 'https://gemini.google.com/app';
 const STREAM_URL =
@@ -60,6 +62,59 @@ export function modelHeader(mode) {
   return id ? JSON.stringify([1, null, null, null, id, null, null, 0, [4]]) : null;
 }
 const DEFAULT_MODEL = process.env.GEMINI_WEB_MODEL || 'default';
+
+/**
+ * Signed-in models: id, mode and think level as the Gemini web app sends them
+ * (think 1 = normal, 2 = extended thinking). Only models confirmed working on
+ * a free account are exposed by the server.
+ */
+// Probed on a free account (Dec 2026): every id in mode 1 answers fast with no
+// reasoning; mode 3 is the thinking tier and streams Gemini's reasoning
+// summaries (~14–20 s a reply). Other ids/modes collapse into one of these.
+export const ACCOUNT_MODELS = {
+  flash: { hex: 'fbb127bbb056c959', mode: 1, think: 1 },
+  thinking: { hex: '9d8ca3786ebdfbea', mode: 3, think: 2 },
+};
+
+function accountModelHeader(spec, uuid) {
+  return JSON.stringify([1, null, null, null, spec.hex, null, null, 0, [4, 5, 6, 8], null, null, 1, null, null, spec.mode, spec.think, uuid]);
+}
+
+/** The web app's 99-slot request for a signed-in user. */
+function accountInner(prompt, ids, spec, uuid, temporary) {
+  const inner = new Array(99).fill(null);
+  inner[0] = [prompt, 0, null, null, null, null, 0];
+  inner[1] = ['en'];
+  inner[2] = [ids[0], ids[1], ids[2], null, null, null, null, null, null, ''];
+  inner[6] = [0];
+  inner[7] = 1;
+  inner[10] = 1;
+  inner[11] = 0;
+  inner[17] = [[0]];
+  inner[18] = 0;
+  inner[27] = 1;
+  inner[30] = [4];
+  inner[41] = [1];
+  if (temporary) inner[45] = 1; // temporary chat: stays out of the user's Gemini history
+  if (spec.mode === 3) inner[49] = 40; // avoids hangs on this mode (per the web app)
+  inner[53] = 0;
+  inner[59] = uuid;
+  inner[61] = [];
+  inner[68] = 1;
+  inner[79] = spec.mode;
+  inner[80] = spec.think;
+  inner[91] = 0;
+  inner[96] = spec.think !== 1 ? 1 : 0;
+  return inner;
+}
+
+function sapisidHash(cookies) {
+  const sapisid = cookies.match(/(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID)=([^;]+)/)?.[1];
+  if (!sapisid) return null;
+  const ts = Math.floor(Date.now() / 1000);
+  const hash = crypto.createHash('sha1').update(`${ts} ${sapisid} https://gemini.google.com`).digest('hex');
+  return `SAPISIDHASH ${ts}_${hash}`;
+}
 
 const BLOCK_PHRASES = [
   'unusual traffic',
@@ -233,7 +288,7 @@ function readThoughts(candidate) {
   if (!Array.isArray(slot)) return '';
   const parts = [];
   const thought = slot[0]?.[0];
-  if (typeof thought === 'string' && thought.trim()) parts.push(thought.trim());
+  if (typeof thought === 'string' && thought.trim()) parts.push(thought.trim().replace(/\n{3,}/g, '\n\n'));
   for (const step of Array.isArray(slot[1]) ? slot[1] : []) {
     if (!Array.isArray(step)) continue;
     const label = typeof step[1] === 'string' ? step[1] : '';
@@ -307,7 +362,7 @@ export function forgetSession() {
   spare = null;
 }
 
-async function fetchSession(signal) {
+async function fetchSession(signal, accountCookieHeader = '') {
   try {
     const res = await request(`${APP_URL}?hl=en`, {
       signal,
@@ -316,6 +371,7 @@ async function fetchSession(signal) {
         'User-Agent': UA,
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
+        ...(accountCookieHeader ? { Cookie: accountCookieHeader } : {}),
       },
     });
     const html = await readAll(res);
@@ -332,7 +388,9 @@ async function fetchSession(signal) {
       turns: 0,
       bl,
       sid: html.match(/"FdrFJe":"([^"]+)"/)?.[1] || '',
-      cookies: setCookies(res),
+      cookies: accountCookieHeader ? mergeCookies(accountCookieHeader, setCookies(res)) : setCookies(res),
+      token: html.match(/"SNlM0e":"([^"]+)"/)?.[1] || null,
+      account: !!accountCookieHeader,
       retire: false,
     };
   } catch (err) {
@@ -382,8 +440,40 @@ export function warmup() {
 
 function retireSession(s) {
   if (s) s.retire = true;
+  if (s?.account) {
+    if (acct === s) acct = null;
+    return;
+  }
   if (session === s) session = null;
   prefetchSpare();
+}
+
+// ── signed-in session ─────────────────────────────────────────────────────
+
+let acct = null;
+onAccountChange(() => {
+  acct = null;
+});
+
+/**
+ * The signed-in session, or null when there is no usable login (the caller
+ * then falls back to guest). A page without an XSRF token means Google no
+ * longer accepts the cookies: refresh them from the browser profile once.
+ */
+async function getAccountSession(signal) {
+  if (acct && !acct.retire && Date.now() - acct.at < SESSION_TTL_MS) return acct;
+  acct = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cookies = accountCookies();
+    if (!cookies) return null;
+    const s = await fetchSession(signal, cookies);
+    if (s.token) {
+      acct = s;
+      return s;
+    }
+    if (attempt === 0 && !(await refreshAccount('rejected'))) return null;
+  }
+  return null;
 }
 
 // ── one turn ──────────────────────────────────────────────────────────────
@@ -402,15 +492,19 @@ async function sleepAbortable(ms, signal) {
  * One turn. `onText(answerSoFar)` fires as the answer grows; `onThought(soFar)`
  * fires as Gemini's under-the-hood work (code runs, thought text) grows.
  */
-async function turn(prompt, ids, s, { onText, onThought, signal, model } = {}) {
-  const inner = [
-    [prompt, 0, null, null, null, null, 0],
-    ['en'],
-    [ids[0], ids[1], ids[2], null, null, null, null, null, null, ''],
-    '',
-    '',
-  ];
+async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, temporary } = {}) {
+  const uuid = crypto.randomUUID();
+  const inner = s.account
+    ? accountInner(prompt, ids, spec, uuid, temporary)
+    : [
+        [prompt, 0, null, null, null, null, 0],
+        ['en'],
+        [ids[0], ids[1], ids[2], null, null, null, null, null, null, ''],
+        '',
+        '',
+      ];
   const form = new URLSearchParams({ 'f.req': JSON.stringify([null, JSON.stringify(inner)]) });
+  if (s.account && s.token) form.set('at', s.token);
   const url =
     STREAM_URL +
     '?' +
@@ -421,7 +515,15 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model } = {}) {
       _reqid: String(100000 + Math.floor(Math.random() * 900000)),
       rt: 'c',
     });
-  const mh = modelHeader(model || DEFAULT_MODEL);
+  const mh = s.account ? accountModelHeader(spec, crypto.randomUUID()) : modelHeader(model || DEFAULT_MODEL);
+  const accountHeaders = s.account
+    ? {
+        'X-Goog-AuthUser': '0',
+        'x-goog-ext-525005358-jspb': JSON.stringify([uuid, 1]),
+        'x-goog-ext-73010989-jspb': '[0]',
+        ...(sapisidHash(s.cookies) ? { Authorization: sapisidHash(s.cookies) } : {}),
+      }
+    : {};
 
   const ac = new AbortController();
   const onOuterAbort = () => ac.abort();
@@ -467,6 +569,7 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model } = {}) {
       if (payload?.[1]?.[0]) {
         newIds = [payload[1][0], payload[1][1] || '', payload?.[4]?.[0]?.[0] || newIds[2]];
       }
+      if (typeof payload?.[42] === 'string') stats.lastModelName = payload[42];
       const candidate = payload?.[4]?.[0];
       if (!candidate) continue;
 
@@ -510,6 +613,7 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model } = {}) {
         'Accept-Language': 'en-US,en;q=0.9',
         'X-Same-Domain': '1',
         ...(mh ? { 'x-goog-ext-525001261-jspb': mh } : {}),
+        ...accountHeaders,
         ...(s.cookies ? { Cookie: s.cookies } : {}),
       },
     });
@@ -602,10 +706,19 @@ function isRetryable(err) {
   return !!err.retryable;
 }
 
-/** One turn with retries; each retry runs on a fresh guest session. */
+/**
+ * One turn with retries. Guest retries run on a fresh guest session; account
+ * retries refresh the login from the browser profile when Google rejects it.
+ * An account request with no usable login falls back to guest.
+ */
 async function turnWithRetry(text, ids, opts) {
   for (let attempt = 0; ; attempt++) {
-    const s = await getSession(opts.signal);
+    let s = opts.spec ? await getAccountSession(opts.signal) : null;
+    if (opts.spec && !s) {
+      opts.onFallback?.();
+      opts = { ...opts, spec: null };
+    }
+    if (!s) s = await getSession(opts.signal);
     await pauseBetweenTurns(opts.signal);
     const started = Date.now();
     try {
@@ -614,15 +727,20 @@ async function turnWithRetry(text, ids, opts) {
       stats.turns++;
       stats.lastTurnMs = Date.now() - started;
       stats.lastError = null;
-      // Rotate a session that has gone slow; prefetch its successor early.
-      if (stats.lastTurnMs > SLOW_TURN_MS) retireSession(s);
-      else if (s.turns >= ROTATE_TURNS - 2 || Date.now() - s.at > SESSION_TTL_MS * 0.8) prefetchSpare();
+      if (!s.account) {
+        // Rotate a guest session that has gone slow; prefetch its successor early.
+        if (stats.lastTurnMs > SLOW_TURN_MS) retireSession(s);
+        else if (s.turns >= ROTATE_TURNS - 2 || Date.now() - s.at > SESSION_TTL_MS * 0.8) prefetchSpare();
+      }
       return res;
     } catch (err) {
       stats.lastError = err.message;
       if (!isRetryable(err) || attempt >= RETRIES) throw err;
       stats.retries++;
       retireSession(s);
+      if (s.account && err instanceof HttpStatusError && [400, 401, 403].includes(err.status)) {
+        await refreshAccount('rejected');
+      }
       // Restarting from scratch: a multi-turn chat id belongs to the old session.
       if (ids[0]) throw err;
       await sleepAbortable(retryDelay(err, attempt), opts.signal);
@@ -632,10 +750,31 @@ async function turnWithRetry(text, ids, opts) {
   }
 }
 
+const FALLBACK_NOTE = 'Not logged in, so this was answered in guest mode. Run `npm run login` to use account models.\n\n';
+
 async function runTurns(prompt, { onText, onThought, signal, model } = {}) {
   const pieces = splitPrompt(prompt, CHUNK_LIMIT);
   let ids = ['', '', ''];
   let answer = '';
+
+  // "account:<name>" picks a signed-in model; anything else is a guest model.
+  const key = String(model || '').startsWith('account:') ? String(model).slice(8) : null;
+  const raw = key?.match(/^([0-9a-f]{16}):(\d+):(\d+)$/); // account:<hex>:<mode>:<think>
+  let spec = raw
+    ? { hex: raw[1], mode: Number(raw[2]), think: Number(raw[3]) }
+    : key
+      ? ACCOUNT_MODELS[key] || ACCOUNT_MODELS.flash
+      : null;
+  let thought = onThought;
+  const fallBack = () => {
+    if (!spec) return;
+    spec = null;
+    if (onThought) {
+      thought = (t) => onThought(FALLBACK_NOTE + t);
+      thought('');
+    }
+  };
+  if (spec && !isSignedIn()) fallBack();
 
   for (let i = 0; i < pieces.length; i++) {
     if (signal?.aborted) throw abortError();
@@ -643,9 +782,12 @@ async function runTurns(prompt, { onText, onThought, signal, model } = {}) {
     const text = pieces.length > 1 ? pieces[i] + (isLast ? GO_SUFFIX : holdSuffix(i, pieces.length)) : pieces[i];
     const res = await turnWithRetry(text, ids, {
       onText: isLast ? onText : undefined,
-      onThought: isLast ? onThought : undefined,
+      onThought: isLast ? (t) => thought?.(t) : undefined,
+      onFallback: fallBack,
       signal,
-      model,
+      model: spec ? undefined : key ? 'default' : model,
+      spec,
+      temporary: pieces.length === 1,
     });
     ids = res.ids;
     answer = res.result;
