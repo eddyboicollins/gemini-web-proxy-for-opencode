@@ -635,6 +635,7 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
   let thoughts = '';
   let newIds = ids;
   let streamed = false;
+  let upstreamError = null;
 
   const onFrame = (line) => {
     let frame;
@@ -644,7 +645,13 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
       return;
     }
     for (const entry of Array.isArray(frame) ? frame : []) {
-      if (!Array.isArray(entry) || entry[0] !== 'wrb.fr' || typeof entry[2] !== 'string') continue;
+      if (!Array.isArray(entry) || entry[0] !== 'wrb.fr') continue;
+      if (typeof entry[2] !== 'string') {
+        // Error frame: ["wrb.fr",null,null,null,null,[8,null,[["…BardErrorInfo",[code,null,message]]]]]
+        const info = entry[5]?.[2]?.[0]?.[1];
+        if (Array.isArray(info) && info[0]) upstreamError = { code: info[0], message: String(info[2] || '') };
+        continue;
+      }
       let payload;
       try {
         payload = JSON.parse(entry[2]);
@@ -758,6 +765,16 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
     }
   }
 
+  if (!result && upstreamError) {
+    // 1173 = this model's usage limit (free accounts get a daily Thinking quota).
+    const e = new Error(`Gemini: ${upstreamError.message || 'error ' + upstreamError.code}`);
+    e.code = upstreamError.code;
+    e.quota = upstreamError.code === 1173 || /limit reached/i.test(upstreamError.message);
+    e.streamed = streamed;
+    e.retryable = !e.quota;
+    throw e;
+  }
+
   if (!result) {
     const block = detectBlock(raw);
     const e = block
@@ -820,6 +837,15 @@ async function turnWithRetry(text, ids, opts) {
       return res;
     } catch (err) {
       stats.lastError = err.message;
+      // Daily limit on a premium mode: drop to the account's fast model now
+      // (like the web app does) and don't try that mode again for an hour.
+      if (err.quota && s.account && opts.spec && opts.spec !== ACCOUNT_MODELS.flash && !err.streamed) {
+        limitedUntil.set(opts.spec, Date.now() + LIMIT_COOLDOWN_MS);
+        opts.onLimit?.();
+        opts = { ...opts, spec: ACCOUNT_MODELS.flash };
+        attempt--;
+        continue;
+      }
       if (!isRetryable(err) || attempt >= RETRIES) throw err;
       stats.retries++;
       retireSession(s);
@@ -836,6 +862,15 @@ async function turnWithRetry(text, ids, opts) {
 }
 
 const FALLBACK_NOTE = 'Not logged in, so this was answered in guest mode. Run `npm run login` to use account models.\n\n';
+const LIMIT_NOTE =
+  "Today's Thinking limit for this Google account is used up, so this was answered by the fast model. Thinking is retried in an hour.\n\n";
+const LIMIT_COOLDOWN_MS = 60 * 60_000;
+const limitedUntil = new Map(); // spec -> timestamp
+
+export function limitInfo() {
+  const until = limitedUntil.get(ACCOUNT_MODELS.thinking) || 0;
+  return until > Date.now() ? { thinkingLimitedForMin: Math.ceil((until - Date.now()) / 60_000) } : {};
+}
 
 async function runTurns(prompt, { onText, onThought, signal, model, images } = {}) {
   const pieces = splitPrompt(prompt, CHUNK_LIMIT);
@@ -860,6 +895,18 @@ async function runTurns(prompt, { onText, onThought, signal, model, images } = {
     }
   };
   if (spec && !isSignedIn()) fallBack();
+  let limitNoted = false;
+  const onLimit = () => {
+    if (limitNoted || !onThought) return;
+    limitNoted = true;
+    const prev = thought;
+    thought = (t) => prev(LIMIT_NOTE + t);
+    thought('');
+  };
+  if (spec && (limitedUntil.get(spec) || 0) > Date.now()) {
+    spec = ACCOUNT_MODELS.flash;
+    onLimit();
+  }
   // Images need a signed-in session: a guest model with an image goes through
   // the account's fast model when logged in.
   if (images?.length && !spec && isSignedIn()) spec = ACCOUNT_MODELS.flash;
@@ -872,6 +919,7 @@ async function runTurns(prompt, { onText, onThought, signal, model, images } = {
       onText: isLast ? onText : undefined,
       onThought: isLast ? (t) => thought?.(t) : undefined,
       onFallback: fallBack,
+      onLimit,
       signal,
       model: spec ? undefined : key ? 'default' : model,
       spec,
