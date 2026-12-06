@@ -390,6 +390,11 @@ async function fetchSession(signal, accountCookieHeader = '') {
     if (res.statusCode === 429) {
       throw new HttpStatusError('Gemini rate-limited this IP (HTTP 429).', 429);
     }
+    if (res.statusCode >= 300 && res.statusCode < 400 && /\/sorry\//.test(res.headers.location || '')) {
+      const e = new HttpStatusError('Google flagged this traffic as unusual and wants a CAPTCHA.', 429);
+      e.sorry = true;
+      throw e;
+    }
     if (res.statusCode !== 200) throw new HttpStatusError(`Could not open Gemini (HTTP ${res.statusCode}).`, res.statusCode);
     const block = detectBlock(html);
     if (block) throw new HttpStatusError(`Google served a bot-challenge page (matched "${block}").`, 429);
@@ -474,13 +479,41 @@ onAccountChange(() => {
  * then falls back to guest). A page without an XSRF token means Google no
  * longer accepts the cookies: refresh them from the browser profile once.
  */
+// When Google sends the account to its CAPTCHA page, leave the account alone
+// for a while (guest keeps working) instead of hammering it with retries.
+const ACCOUNT_COOLDOWN_MS = 20 * 60_000;
+let accountCooldownUntil = 0;
+let lastAccountProblem = '';
+
+export function accountCooldownInfo() {
+  return accountCooldownUntil > Date.now()
+    ? { accountPausedForMin: Math.ceil((accountCooldownUntil - Date.now()) / 60_000), accountPausedWhy: lastAccountProblem }
+    : {};
+}
+
+function pauseAccount(why) {
+  accountCooldownUntil = Date.now() + ACCOUNT_COOLDOWN_MS;
+  lastAccountProblem = why;
+  acct = null;
+}
+
 async function getAccountSession(signal) {
+  if (accountCooldownUntil > Date.now()) return null;
   if (acct && !acct.retire && Date.now() - acct.at < SESSION_TTL_MS) return acct;
   acct = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     const cookies = accountCookies();
     if (!cookies) return null;
-    const s = await fetchSession(signal, cookies);
+    let s;
+    try {
+      s = await fetchSession(signal, cookies);
+    } catch (err) {
+      if (err.sorry || (err instanceof HttpStatusError && err.status === 429)) {
+        pauseAccount(err.message);
+        return null;
+      }
+      throw err;
+    }
     if (s.token) {
       acct = s;
       return s;
@@ -849,6 +882,7 @@ async function turnWithRetry(text, ids, opts) {
       if (!isRetryable(err) || attempt >= RETRIES) throw err;
       stats.retries++;
       retireSession(s);
+      if (s.account && err instanceof HttpStatusError && err.status === 429) pauseAccount(err.message);
       if (s.account && err instanceof HttpStatusError && [400, 401, 403].includes(err.status)) {
         await refreshAccount('rejected');
       }
@@ -890,7 +924,12 @@ async function runTurns(prompt, { onText, onThought, signal, model, images } = {
     if (!spec) return;
     spec = null;
     if (onThought) {
-      thought = (t) => onThought(FALLBACK_NOTE + t);
+      const note = accountCooldownUntil > Date.now()
+        ? `Google flagged your account's traffic as unusual, so the account is paused for ${Math.ceil((accountCooldownUntil - Date.now()) / 60_000)} min and this was answered in guest mode. Opening gemini.google.com in the login browser (login.cmd) and solving its CAPTCHA clears it sooner.
+
+`
+        : FALLBACK_NOTE;
+      thought = (t) => onThought(note + t);
       thought('');
     }
   };

@@ -10,7 +10,7 @@
  */
 
 import http from 'node:http';
-import { askGemini, hasSession, sessionInfo, forgetSession, warmup, limitInfo, STALL_TIMEOUT_MS } from './gemini.mjs';
+import { askGemini, hasSession, sessionInfo, forgetSession, warmup, limitInfo, accountCooldownInfo, STALL_TIMEOUT_MS } from './gemini.mjs';
 import { buildPrompt, parseToolCalls, hasToolMarker, titleRequest, extractImages, TOOL_START_RE } from './prompt.mjs';
 import { accountInfo, startAccountKeeper } from './account.mjs';
 
@@ -331,6 +331,7 @@ Gemini session cached: <b>${hasSession() ? 'yes' : 'no'}</b></p>
         ok: true,
         ...accountInfo(),
         ...limitInfo(),
+        ...accountCooldownInfo(),
         ...sessionInfo(),
         stallTimeoutMs: STALL_TIMEOUT_MS,
       });
