@@ -1,0 +1,43 @@
+{
+  "name": "gemini-web-proxy-for-opencode",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Free Gemini for OpenCode with no API key and no login: an OpenAI-compatible proxy for gemini.google.com guest mode, with tool calling, streaming and zero dependencies.",
+  "keywords": [
+    "opencode",
+    "gemini",
+    "gemini-web",
+    "free-gemini",
+    "gemini-api",
+    "no-api-key",
+    "openai-compatible",
+    "openai-api",
+    "proxy",
+    "llm-proxy",
+    "coding-agent",
+    "ai-coding",
+    "tool-calling",
+    "google-gemini",
+    "local-llm-server"
+  ],
+  "homepage": "https://github.com/eddyboicollins/gemini-web-proxy-for-opencode#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eddyboicollins/gemini-web-proxy-for-opencode.git"
+  },
+  "bugs": {
+    "url": "https://github.com/eddyboicollins/gemini-web-proxy-for-opencode/issues"
+  },
+  "license": "MIT",
+  "bin": {
+    "gemini-web": "src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "chat": "node src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
