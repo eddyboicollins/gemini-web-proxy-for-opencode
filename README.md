@@ -113,6 +113,12 @@ the running server picks it up without a restart.
 - **Your Gemini history stays clean:** account requests use temporary chats.
 - **Log out:** `npm run logout` deletes the profile and the saved session.
 
+**Images:** once logged in, images you attach in OpenCode are uploaded to
+Gemini and it can see them (screenshots, photos, diagrams). If a guest model is
+selected, image requests go through your account automatically. Each image is
+uploaded once and reused while OpenCode resends the history. Without a login,
+images are skipped and the model only sees "[image attached]".
+
 The profile and session live in `~/.gemini-web-proxy/`, never in the repo.
 This is unofficial automated use of your Google account, so a spare account is
 the safer choice.
@@ -136,6 +142,9 @@ Yes, it's free, and no, you don't need a key. It uses the same public guest mode
 **Does it need my Google account?**
 No. Guest models need nothing. Logging in is optional and only unlocks the account models; you never paste cookies.
 
+**Can it see images?**
+Yes, once you run `npm run login`. Attach them in OpenCode as usual.
+
 **Can I get thinking mode?**
 Yes, with `npm run login` and the `gemini-account-thinking` model. Guest mode has no thinking, and there is no temperature or effort setting either way.
 
@@ -147,7 +156,7 @@ It uses an undocumented Google endpoint, so Google can change it at any time. If
 
 ## Limits
 
-- Text only: no images or file uploads in guest mode.
+- Guest mode is text only. Images need `npm run login`. Other file uploads (PDFs etc.) aren't supported yet.
 - One request at a time, on purpose. Parallel chats from one IP trigger Google's abuse detection.
 - Not private. It's Google's free consumer product, so don't send secrets.
 - Tool calling is emulated. It works well, but now and then the model may describe an action instead of doing it.

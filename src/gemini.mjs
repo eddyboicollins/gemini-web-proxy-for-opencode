@@ -81,9 +81,12 @@ function accountModelHeader(spec, uuid) {
 }
 
 /** The web app's 99-slot request for a signed-in user. */
-function accountInner(prompt, ids, spec, uuid, temporary) {
+function accountInner(prompt, ids, spec, uuid, temporary, files = []) {
   const inner = new Array(99).fill(null);
-  inner[0] = [prompt, 0, null, null, null, null, 0];
+  const refs = files.length
+    ? files.map((f) => [[f.ref, f.kind || 1, null, f.mime], f.name, null, null, null, null, null, null, [0]])
+    : null;
+  inner[0] = [prompt, 0, null, refs, null, null, 0];
   inner[1] = ['en'];
   inner[2] = [ids[0], ids[1], ids[2], null, null, null, null, null, null, ''];
   inner[6] = [0];
@@ -136,6 +139,9 @@ function abortError() {
 
 /** Resolves with the response stream; rejects on transport errors. */
 function request(urlString, { method = 'GET', headers = {}, body, signal, timeoutMs } = {}) {
+  if (body != null && !Object.keys(headers).some((h) => h.toLowerCase() === 'content-length')) {
+    headers = { ...headers, 'Content-Length': Buffer.byteLength(body) };
+  }
   return new Promise((resolve, reject) => {
     const u = new URL(urlString);
     const req = https.request(
@@ -279,7 +285,13 @@ function splitWork(text) {
     work.push(block.trim());
     return '\n\n';
   });
-  return { answer: answer.replace(/^\s+/, '').replace(/\n{3,}/g, '\n\n'), work };
+  return {
+    answer: answer
+      .replace(/ ?\[cite(?:_start|_end)?(?::[^\]\n]*)?\]/g, '') // Gemini's source markers
+      .replace(/^\s+/, '')
+      .replace(/\n{3,}/g, '\n\n'),
+    work,
+  };
 }
 
 /** Thought text (candidate[37][0][0]) plus tool-step labels (candidate[37][1]). */
@@ -390,6 +402,8 @@ async function fetchSession(signal, accountCookieHeader = '') {
       sid: html.match(/"FdrFJe":"([^"]+)"/)?.[1] || '',
       cookies: accountCookieHeader ? mergeCookies(accountCookieHeader, setCookies(res)) : setCookies(res),
       token: html.match(/"SNlM0e":"([^"]+)"/)?.[1] || null,
+      pushId: html.match(/"qKIAYe":"([^"]+)"/)?.[1] || 'feeds/mcudyrk2a4khkz',
+      pctx: html.match(/"Ylro7b":"([^"]+)"/)?.[1] || '',
       account: !!accountCookieHeader,
       retire: false,
     };
@@ -476,6 +490,76 @@ async function getAccountSession(signal) {
   return null;
 }
 
+// ── image upload (signed in only) ─────────────────────────────────────────
+
+const UPLOAD_URL = 'https://push.clients6.google.com/upload/';
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_IMAGES = 10;
+// OpenCode resends the whole history every step; Google keeps uploads for a
+// day, so an image is uploaded once and its reference reused.
+const uploadCache = new Map(); // sha1 -> { ref, at }
+const UPLOAD_TTL_MS = 12 * 60 * 60_000;
+
+async function readBodyText(res) {
+  return (await readAll(res)).trim();
+}
+
+async function uploadOne(s, { data, mime, name }, signal) {
+  const key = crypto.createHash('sha1').update(data).digest('hex');
+  const hit = uploadCache.get(key);
+  if (hit && Date.now() - hit.at < UPLOAD_TTL_MS) return hit.ref;
+
+  const base = {
+    'User-Agent': UA,
+    Origin: 'https://gemini.google.com',
+    Referer: 'https://gemini.google.com/',
+    'X-Tenant-Id': 'bard-storage',
+    'Push-ID': s.pushId,
+    ...(s.pctx ? { 'X-Client-Pctx': s.pctx } : {}),
+    Cookie: s.cookies,
+    Accept: '*/*',
+  };
+  const start = await request(UPLOAD_URL, {
+    method: 'POST',
+    signal,
+    timeoutMs: 30_000,
+    body: `File name: ${name.replace(/[\r\n]/g, '')}`,
+    headers: {
+      ...base,
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Header-Content-Length': String(data.length),
+      'X-Goog-Upload-Header-Content-Type': mime,
+    },
+  });
+  await readAll(start).catch(() => '');
+  const uploadUrl = start.headers['x-goog-upload-url'];
+  if (start.statusCode !== 200 || !uploadUrl) throw new Error(`Image upload failed to start (HTTP ${start.statusCode}).`);
+
+  const done = await request(uploadUrl, {
+    method: 'POST',
+    signal,
+    timeoutMs: 60_000,
+    body: data,
+    headers: { ...base, 'Content-Type': mime, 'X-Goog-Upload-Command': 'upload, finalize', 'X-Goog-Upload-Offset': '0' },
+  });
+  const ref = await readBodyText(done);
+  if (done.statusCode !== 200 || !ref.startsWith('/')) throw new Error(`Image upload failed (HTTP ${done.statusCode}).`);
+  uploadCache.set(key, { ref, at: Date.now() });
+  return ref;
+}
+
+/** images: [{ data: Buffer, mime, name }] → Gemini file refs (most recent MAX_IMAGES). */
+async function uploadImages(s, images, signal) {
+  const list = images.filter((im) => im.data.length <= MAX_IMAGE_BYTES).slice(-MAX_IMAGES);
+  const files = [];
+  for (const im of list) {
+    files.push({ ref: await uploadOne(s, im, signal), kind: 1, mime: im.mime, name: im.name });
+  }
+  return files;
+}
+
 // ── one turn ──────────────────────────────────────────────────────────────
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -492,10 +576,11 @@ async function sleepAbortable(ms, signal) {
  * One turn. `onText(answerSoFar)` fires as the answer grows; `onThought(soFar)`
  * fires as Gemini's under-the-hood work (code runs, thought text) grows.
  */
-async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, temporary } = {}) {
+async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, temporary, images } = {}) {
   const uuid = crypto.randomUUID();
+  const files = s.account && images?.length ? await uploadImages(s, images, signal) : [];
   const inner = s.account
-    ? accountInner(prompt, ids, spec, uuid, temporary)
+    ? accountInner(prompt, ids, spec, uuid, temporary, files)
     : [
         [prompt, 0, null, null, null, null, 0],
         ['en'],
@@ -752,7 +837,7 @@ async function turnWithRetry(text, ids, opts) {
 
 const FALLBACK_NOTE = 'Not logged in, so this was answered in guest mode. Run `npm run login` to use account models.\n\n';
 
-async function runTurns(prompt, { onText, onThought, signal, model } = {}) {
+async function runTurns(prompt, { onText, onThought, signal, model, images } = {}) {
   const pieces = splitPrompt(prompt, CHUNK_LIMIT);
   let ids = ['', '', ''];
   let answer = '';
@@ -775,6 +860,9 @@ async function runTurns(prompt, { onText, onThought, signal, model } = {}) {
     }
   };
   if (spec && !isSignedIn()) fallBack();
+  // Images need a signed-in session: a guest model with an image goes through
+  // the account's fast model when logged in.
+  if (images?.length && !spec && isSignedIn()) spec = ACCOUNT_MODELS.flash;
 
   for (let i = 0; i < pieces.length; i++) {
     if (signal?.aborted) throw abortError();
@@ -788,6 +876,7 @@ async function runTurns(prompt, { onText, onThought, signal, model } = {}) {
       model: spec ? undefined : key ? 'default' : model,
       spec,
       temporary: pieces.length === 1,
+      images: isLast ? images : undefined,
     });
     ids = res.ids;
     answer = res.result;
@@ -801,11 +890,11 @@ async function runTurns(prompt, { onText, onThought, signal, model } = {}) {
  * @param {string} prompt
  * @param {{ onText?: Function, onThought?: Function, signal?: AbortSignal, model?: string }} [opts]
  */
-export function askGemini(prompt, { onText, onThought, signal, model } = {}) {
+export function askGemini(prompt, { onText, onThought, signal, model, images } = {}) {
   if (!prompt || !prompt.trim()) return Promise.reject(new Error('Empty prompt.'));
   const task = queue.then(() => {
     if (signal?.aborted) throw abortError();
-    return runTurns(prompt, { onText, onThought, signal, model });
+    return runTurns(prompt, { onText, onThought, signal, model, images });
   });
   queue = task.catch(() => {});
   if (!signal) return task;

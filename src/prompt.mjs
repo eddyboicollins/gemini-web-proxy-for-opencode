@@ -60,14 +60,46 @@ function contentToText(content) {
       .map((part) => {
         if (typeof part === 'string') return part;
         if (part?.type === 'text') return part.text || '';
-        if (part?.type === 'image_url' || part?.type === 'image') return '[image attached — not visible to this model]';
-        if (part?.type === 'file') return '[file attached — not readable by this model]';
+        if (part?.type === 'image_url' || part?.type === 'image' || part?.type === 'input_image') return '[image attached]';
+        if (part?.type === 'file') return isImageFile(part) ? '[image attached]' : '[file attached — not readable by this model]';
         return '';
       })
       .filter(Boolean)
       .join('\n');
   }
   return String(content);
+}
+
+const isImageFile = (part) => /^data:image\//.test(part?.file?.file_data || '');
+
+function decodeDataUrl(url) {
+  const m = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(url || '');
+  if (!m || !m[1].startsWith('image/')) return null;
+  return { mime: m[1], data: Buffer.from(m[3], m[2] ? 'base64' : 'utf8') };
+}
+
+/**
+ * Images attached anywhere in the conversation (OpenAI image_url parts, or
+ * file parts holding an image data URL), oldest first. Only data: URLs —
+ * OpenCode inlines attachments that way.
+ */
+export function extractImages(messages) {
+  const images = [];
+  for (const m of messages || []) {
+    if (!Array.isArray(m.content)) continue;
+    for (const part of m.content) {
+      const url =
+        part?.image_url?.url ||
+        (typeof part?.image_url === 'string' ? part.image_url : null) ||
+        part?.file?.file_data ||
+        (part?.type === 'image' ? part.image : null);
+      const img = decodeDataUrl(url);
+      if (!img) continue;
+      const ext = img.mime.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+      images.push({ ...img, name: part?.file?.filename || `image${images.length + 1}.${ext}` });
+    }
+  }
+  return images;
 }
 
 function parseArgs(args) {

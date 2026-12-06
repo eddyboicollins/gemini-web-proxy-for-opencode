@@ -11,7 +11,7 @@
 
 import http from 'node:http';
 import { askGemini, hasSession, sessionInfo, forgetSession, warmup, STALL_TIMEOUT_MS } from './gemini.mjs';
-import { buildPrompt, parseToolCalls, hasToolMarker, titleRequest, TOOL_START_RE } from './prompt.mjs';
+import { buildPrompt, parseToolCalls, hasToolMarker, titleRequest, extractImages, TOOL_START_RE } from './prompt.mjs';
 import { accountInfo, startAccountKeeper } from './account.mjs';
 
 const PORT = Number(process.env.GEMINI_WEB_PORT || 8788);
@@ -80,6 +80,7 @@ function modelList() {
       owned_by: 'google',
       name: m.name,
       context_length: 120000,
+      architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
     })),
   };
 }
@@ -128,9 +129,10 @@ async function handleChat(req, res) {
   }
 
   const prompt = buildPrompt(messages, tools);
+  const images = extractImages(messages);
   log(
     `chat ${stream ? 'stream' : 'whole'} · ${messages.length} messages · ${tools.length} tools · ` +
-      `${prompt.length} chars of prompt · model=${model}`,
+      `${prompt.length} chars of prompt${images.length ? ` · ${images.length} image(s)` : ""} · model=${model}`,
   );
   if (!messages.length) {
     return json(res, 400, { error: { message: 'No messages supplied.', type: 'invalid_request_error' } });
@@ -145,7 +147,7 @@ async function handleChat(req, res) {
   if (!stream) {
     let result;
     try {
-      result = await askGemini(prompt, { signal: ac.signal, model: upstream });
+      result = await askGemini(prompt, { signal: ac.signal, model: upstream, images });
     } catch (err) {
       log(`error after ${Math.round((Date.now() - started) / 1000)}s: ${err.message}`);
       return json(res, 502, { error: { message: err.message, type: 'upstream_error' } });
@@ -242,7 +244,7 @@ async function handleChat(req, res) {
   }, KEEPALIVE_MS);
 
   try {
-    await askGemini(prompt, { onText, onThought, signal: ac.signal, model: upstream });
+    await askGemini(prompt, { onText, onThought, signal: ac.signal, model: upstream, images });
     const parsed = parseToolCalls(full, { allowJsonFence: tools.length > 0 });
 
     if (parsed.calls.length) {
