@@ -34,6 +34,10 @@ const num = (name, def) => {
 
 export const STREAM_TIMEOUT_MS = num('GEMINI_WEB_STREAM_TIMEOUT_MS', 600_000);
 export const STALL_TIMEOUT_MS = num('GEMINI_WEB_STALL_TIMEOUT_MS', 180_000);
+const FIRST_OUTPUT_MS = num('GEMINI_WEB_FIRST_OUTPUT_MS', 60_000);
+// Give up on one request after this much retrying, with a clear error,
+// instead of leaving OpenCode spinning for many minutes.
+const RETRY_BUDGET_MS = num('GEMINI_WEB_RETRY_BUDGET_MS', 150_000);
 // The StreamGenerate API takes 140k+ chars in one turn (measured); the old 26k
 // limit was the web paste box. 120k keeps a coding-agent prompt to one turn.
 const CHUNK_LIMIT = num('GEMINI_WEB_CHUNK_LIMIT', 120_000);
@@ -649,12 +653,18 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
 
   let idleTimer = null;
   let stalled = false;
+  let gotFrame = false;
+  // A throttled request just hangs with nothing sent: give up on it after
+  // FIRST_OUTPUT_MS. Once Gemini has started answering, allow long pauses.
   const bumpIdle = () => {
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      stalled = true;
-      ac.abort();
-    }, STALL_TIMEOUT_MS);
+    idleTimer = setTimeout(
+      () => {
+        stalled = true;
+        ac.abort();
+      },
+      gotFrame ? STALL_TIMEOUT_MS : FIRST_OUTPUT_MS,
+    );
   };
   const hardTimer = setTimeout(() => {
     stalled = true;
@@ -695,6 +705,7 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
       if (payload?.[1]?.[0]) {
         newIds = [payload[1][0], payload[1][1] || '', payload?.[4]?.[0]?.[0] || newIds[2]];
       }
+      gotFrame = true;
       if (typeof payload?.[42] === 'string') stats.lastModelName = payload[42];
       // payload[31] marks a canned failure ("Sorry, something went wrong…")
       // sent as if it were an answer: never pass that text on.
@@ -775,7 +786,9 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
     err.streamed = streamed;
     if (signal?.aborted) throw abortError();
     if (stalled) {
-      const e = new Error(`Gemini stopped responding (no output for ${Math.round(STALL_TIMEOUT_MS / 1000)}s).`);
+      const e = new Error(
+        `Gemini stopped responding (no output for ${Math.round((gotFrame ? STALL_TIMEOUT_MS : FIRST_OUTPUT_MS) / 1000)}s).`,
+      );
       e.streamed = streamed;
       e.retryable = true;
       throw e;
@@ -811,6 +824,12 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
   }
 
   if (!result && upstreamError) {
+    // 1155 = too many requests from this IP: back off like a 429.
+    if (upstreamError.code === 1155 || /too many requests/i.test(upstreamError.message)) {
+      const e = new HttpStatusError('Google is rate-limiting this connection (too many requests).', 429);
+      e.streamed = streamed;
+      throw e;
+    }
     // 1173 = this model's usage limit (free accounts get a daily Thinking quota).
     const e = new Error(`Gemini: ${upstreamError.message || 'error ' + upstreamError.code}`);
     e.code = upstreamError.code;
@@ -859,6 +878,7 @@ function isRetryable(err) {
  * An account request with no usable login falls back to guest.
  */
 async function turnWithRetry(text, ids, opts) {
+  const began = Date.now();
   for (let attempt = 0; ; attempt++) {
     let s = opts.spec ? await getAccountSession(opts.signal) : null;
     if (opts.spec && !s) {
@@ -892,6 +912,12 @@ async function turnWithRetry(text, ids, opts) {
         continue;
       }
       if (!isRetryable(err) || attempt >= RETRIES) throw err;
+      if (Date.now() - began + retryDelay(err, attempt) > RETRY_BUDGET_MS) {
+        throw new Error(
+          `${err.message} Gave up after ${Math.round((Date.now() - began) / 1000)}s of retrying. ` +
+            'Google is probably throttling this IP: wait a few minutes, then try again.',
+        );
+      }
       stats.retries++;
       retireSession(s);
       if (s.account && err instanceof HttpStatusError && err.status === 429) pauseAccount(err.message);
