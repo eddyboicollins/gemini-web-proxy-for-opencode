@@ -127,6 +127,12 @@ async function handleChat(req, res) {
     log(`title answered locally: ${title}`);
     return quickReply(res, { stream, model, id, created }, title);
   }
+  if (!tools.length) {
+    // Tool-less calls are OpenCode utilities (title, summary): show what they ask.
+    const first = messages.find((m) => m.role === 'system') || messages[0];
+    const text = typeof first?.content === 'string' ? first.content : JSON.stringify(first?.content || '');
+    log(`no-tools request starts: ${JSON.stringify(text.slice(0, 100))}`);
+  }
 
   const prompt = buildPrompt(messages, tools);
   const images = extractImages(messages);

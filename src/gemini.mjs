@@ -669,6 +669,7 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
   let newIds = ids;
   let streamed = false;
   let upstreamError = null;
+  let failedReply = false;
 
   const onFrame = (line) => {
     let frame;
@@ -695,6 +696,10 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
         newIds = [payload[1][0], payload[1][1] || '', payload?.[4]?.[0]?.[0] || newIds[2]];
       }
       if (typeof payload?.[42] === 'string') stats.lastModelName = payload[42];
+      // payload[31] marks a canned failure ("Sorry, something went wrong…")
+      // sent as if it were an answer: never pass that text on.
+      if (payload?.[31]) failedReply = true;
+      if (failedReply) continue;
       const candidate = payload?.[4]?.[0];
       if (!candidate) continue;
 
@@ -796,6 +801,13 @@ async function turn(prompt, ids, s, { onText, onThought, signal, model, spec, te
       const fallback = findBestTextCandidate(raw);
       if (fallback) result = stripCodeFence(splitWork(fallback).answer).trim();
     }
+  }
+
+  if (failedReply) {
+    const e = new Error('Gemini sent its "something went wrong" reply.');
+    e.streamed = streamed;
+    e.retryable = true;
+    throw e;
   }
 
   if (!result && upstreamError) {

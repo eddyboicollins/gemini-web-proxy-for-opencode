@@ -35,11 +35,15 @@ function clipOld(text, limit) {
 export function titleRequest(messages, tools) {
   if (tools?.length) return null;
   const list = messages || [];
-  const sys = list
-    .filter((m) => m.role === 'system')
+  // Agent steps always carry tools; a tool-less request asking for a title is
+  // OpenCode's session-title call (its wording changes between versions).
+  const asks = list
+    .filter((m) => m.role === 'system' || m.role === 'user')
     .map((m) => contentToText(m.content))
     .join('\n');
-  if (!/title generator|generate a (short |concise |brief )?title|thread title/i.test(sys)) return null;
+  if (!/title generator|generate (a |the )?(short |concise |brief )?title|(thread|session|conversation|chat) title/i.test(asks)) {
+    return null;
+  }
   const users = list.filter((m) => m.role === 'user');
   const text = contentToText(users[users.length - 1]?.content)
     .replace(/<[^>]+>/g, ' ')
